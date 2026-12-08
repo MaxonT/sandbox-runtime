@@ -614,7 +614,8 @@ function generateReadDenyUnlinkRules(
  * Render one SBPL rule applying `action` for each of `operations` to any
  * path matching one of `filters`, reporting `logTag` on a match. Emits
  * nothing for an empty filter set: a rule with no filter would match every
- * path.
+ * path. Sibling `subpath` / `literal` filters are folded into alternation
+ * regexes ({@link foldPathFilters}).
  */
 function renderRule(
   action: 'allow' | 'deny',
@@ -623,11 +624,114 @@ function renderRule(
   logTag: string,
 ): string[] {
   if (filters.size === 0) return []
+  const rendered = pathFilterFolding ? foldPathFilters(filters) : [...filters]
   return [
     `(${action} ${operations.join(' ')}`,
-    ...[...filters].map(f => `  ${f}`),
+    ...rendered.map(f => `  ${f}`),
     `  (with message "${logTag}"))`,
   ]
+}
+
+let pathFilterFolding = true
+
+/**
+ * Test-only: turn {@link foldPathFilters} off (or back on) so a profile can
+ * be rendered with one filter per path and diffed against the folded one.
+ */
+export function setPathFilterFoldingForTesting(enabled: boolean): void {
+  pathFilterFolding = enabled
+}
+
+/** A `(subpath "…")` or `(literal "…")` filter, string as escapePath wrote it. */
+const PLAIN_PATH_FILTER = /^\((subpath|literal) ("(?:[^"\\]|\\.)*")\)$/
+
+/**
+ * The tail after the alternation for each filter kind: `subpath` matches
+ * the path and everything beneath it, `literal` the path alone.
+ */
+const FOLD_TAIL = { subpath: ')(/.*)?$', literal: ')$' } as const
+
+/**
+ * Fold the `subpath` and `literal` filters of one rule that share a parent
+ * directory into anchored regexes, `^<dir>/(a|b|…)(/.*)?$` for subpaths
+ * and `^<dir>/(a|b|…)$` for literals, chunked under
+ * {@link SBPL_STRING_MAX_BYTES}. The filters of a rule are alternatives (a
+ * path matching any one of them matches the rule), so the folded rule
+ * matches exactly the paths the unfolded one did; it only costs
+ * sandbox-exec far less to compile, since that time grows with the number
+ * of filters. Each name is escaped with {@link escapeRegexLiteral}, so a
+ * name is matched byte for byte whatever characters it holds.
+ *
+ * Left as they are: every other filter (regex, require-all, vnode-type …),
+ * paths that are not plain absolute normalized paths or sit directly under
+ * `/`, names too long for one regex, and directories with fewer than
+ * {@link MIN_FOLD_GROUP_SIZE} foldable filters of one kind. Output order is
+ * the input order, a folded group taking the place of its first filter.
+ */
+function foldPathFilters(filters: ReadonlySet<string>): string[] {
+  interface FoldGroup {
+    kind: keyof typeof FOLD_TAIL
+    dir: string
+    members: { filter: string; name: string }[]
+  }
+  const groups = new Map<string, FoldGroup>()
+  const groupOf = new Map<string, FoldGroup>()
+  for (const filter of filters) {
+    const match = PLAIN_PATH_FILTER.exec(filter)
+    if (!match) continue
+    const kind = match[1] as FoldGroup['kind']
+    const filterPath = JSON.parse(match[2]) as string
+    if (
+      !filterPath.startsWith('/') ||
+      filterPath.endsWith('/') ||
+      path.posix.normalize(filterPath) !== filterPath
+    ) {
+      continue
+    }
+    const dir = path.posix.dirname(filterPath)
+    if (dir === '/') continue
+    const key = `${kind}\0${dir}`
+    let group = groups.get(key)
+    if (!group) {
+      group = { kind, dir, members: [] }
+      groups.set(key, group)
+    }
+    group.members.push({ filter, name: path.posix.basename(filterPath) })
+  }
+
+  const folded = new Map<FoldGroup, string[]>()
+  for (const group of groups.values()) {
+    const prefix = `^${escapeRegexLiteral(group.dir)}/(`
+    const tail = FOLD_TAIL[group.kind]
+    const fixedLength = regexLength(prefix) + regexLength(tail)
+    const members = group.members.filter(
+      m =>
+        fixedLength + regexLength(escapeRegexLiteral(m.name)) <=
+        SBPL_STRING_MAX_BYTES,
+    )
+    if (members.length < MIN_FOLD_GROUP_SIZE) continue
+    for (const m of members) groupOf.set(m.filter, group)
+    folded.set(
+      group,
+      chunkAlternatives(
+        members.map(m => escapeRegexLiteral(m.name)),
+        fixedLength,
+      ).map(names => `(regex ${escapePath(prefix + names + tail)})`),
+    )
+  }
+
+  const rendered: string[] = []
+  const emitted = new Set<FoldGroup>()
+  for (const filter of filters) {
+    const group = groupOf.get(filter)
+    if (!group) {
+      rendered.push(filter)
+    } else if (!emitted.has(group)) {
+      emitted.add(group)
+      rendered.push(...folded.get(group)!)
+    }
+  }
+  return rendered
 }
 
 /**
@@ -663,7 +767,7 @@ const SBPL_STRING_MAX_BYTES = 900
  * Below this many names, one regex is not shorter than the literal filters
  * it would replace.
  */
-const MIN_DENY_GROUP_SIZE = 4
+const MIN_FOLD_GROUP_SIZE = 4
 
 /**
  * Literal deny paths of the shape `<dir>/<name>/<leaf>` that share `dir` and
@@ -684,7 +788,7 @@ interface LiteralDenyGroup {
  * profile compile time proportional to the names, not to the repeated
  * absolute prefix (sandbox-exec compiles a few thousand path filters in
  * seconds; a few dozen regexes in milliseconds). Globs, paths that do not
- * fit a group of at least {@link MIN_DENY_GROUP_SIZE} names, and names too
+ * fit a group of at least {@link MIN_FOLD_GROUP_SIZE} names, and names too
  * long for one regex are returned in `rest` unchanged.
  */
 function groupLiteralDenyPaths(entries: readonly PathEntry[]): {
@@ -733,7 +837,7 @@ function groupLiteralDenyPaths(entries: readonly PathEntry[]): {
           fixedLength + regexLength(escapeRegexLiteral(name)) <=
           SBPL_STRING_MAX_BYTES,
       )
-      if (group.names.length < MIN_DENY_GROUP_SIZE) continue
+      if (group.names.length < MIN_FOLD_GROUP_SIZE) continue
       groups.push(group)
       for (const name of group.names) {
         for (const leaf of group.leaves) {
@@ -751,6 +855,35 @@ function groupLiteralDenyPaths(entries: readonly PathEntry[]): {
 /** Bytes a regex fragment occupies inside an SBPL string literal. */
 function regexLength(fragment: string): number {
   return Buffer.byteLength(escapePath(fragment)) - 2
+}
+
+/**
+ * Join already-escaped regex `alternatives` with `|` into as few chunks as
+ * fit {@link SBPL_STRING_MAX_BYTES} once `fixedLength` bytes of prefix and
+ * tail are added. Each alternative must fit on its own.
+ */
+function chunkAlternatives(
+  alternatives: readonly string[],
+  fixedLength: number,
+): string[] {
+  const chunks: string[][] = []
+  let chunk: string[] = []
+  let chunkLength = 0
+  for (const name of alternatives) {
+    const nameLength = regexLength(name) + (chunk.length === 0 ? 0 : 1)
+    if (
+      chunk.length > 0 &&
+      fixedLength + chunkLength + nameLength > SBPL_STRING_MAX_BYTES
+    ) {
+      chunks.push(chunk)
+      chunk = []
+      chunkLength = 0
+    }
+    chunk.push(name)
+    chunkLength += chunk.length === 1 ? regexLength(name) : nameLength
+  }
+  chunks.push(chunk)
+  return chunks.map(names => names.join('|'))
 }
 
 function groupRegexPrefix(group: LiteralDenyGroup): string {
@@ -775,25 +908,10 @@ function literalDenyGroupFilters(group: LiteralDenyGroup): {
   const prefix = groupRegexPrefix(group)
   const denyTail = groupDenyTail(group)
   const pinTail = ')$'
-  const fixedLength = regexLength(prefix) + regexLength(denyTail)
-  const chunks: string[][] = []
-  let chunk: string[] = []
-  let chunkLength = 0
-  for (const name of group.names.map(escapeRegexLiteral)) {
-    const nameLength = regexLength(name) + (chunk.length === 0 ? 0 : 1)
-    if (
-      chunk.length > 0 &&
-      fixedLength + chunkLength + nameLength > SBPL_STRING_MAX_BYTES
-    ) {
-      chunks.push(chunk)
-      chunk = []
-      chunkLength = 0
-    }
-    chunk.push(name)
-    chunkLength += chunk.length === 1 ? regexLength(name) : nameLength
-  }
-  chunks.push(chunk)
-  const alternations = chunks.map(names => names.join('|'))
+  const alternations = chunkAlternatives(
+    group.names.map(escapeRegexLiteral),
+    regexLength(prefix) + regexLength(denyTail),
+  )
   return {
     deny: alternations.map(
       names => `(regex ${escapePath(prefix + names + denyTail)})`,

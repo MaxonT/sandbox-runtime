@@ -1,0 +1,18 @@
+name: sandbox folding verification
+on:
+  push:
+    branches: ['tmp/ci-*']
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - run: bun test test/sandbox/macos-filter-folding.test.ts
+      - run: bun run typecheck
